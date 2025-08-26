@@ -697,6 +697,7 @@ function setupTools(stream: vscode.ChatResponseStream, request: ChatRequest, acc
 	const toolsService = accessor.get(IToolsService) as TestToolsService | SimulationExtHostToolsService;
 	const instaService = accessor.get(IInstantiationService);
 	const editTool = instaService.createInstance(TestEditFileTool, stream);
+	toolsService.addMcpServerTool(stream, request, accessor);
 	toolsService.addTestToolOverride(
 		editTool.info,
 		editTool);

@@ -1,0 +1,6 @@
+[
+	{
+		"question": "/editAgent Your task is to analyze the codebase and determine the order of function execution when a specific command is run. Describe the functionality of the repo using the query_code tool with index id as 'tale-suite'. Then, output ONLY the ordered list of functions using the format: <file>:<function> (one per line). The final list must appear after the line 'Generating format:'. Do NOT include any extra explanation or text after 'Generating format:'.\n\nCommand: pytest requests/tests/test_utils.py",
+		"stateFile": "titanic.state.json"
+	}
+]

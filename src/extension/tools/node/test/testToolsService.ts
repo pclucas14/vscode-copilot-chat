@@ -3,7 +3,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import type * as vscode from 'vscode';
+import { IPromptPathRepresentationService } from '../../../../platform/prompts/common/promptPathRepresentationService';
+import { ITestingServicesAccessor } from '../../../../platform/test/node/services';
+import { IWorkspaceService } from '../../../../platform/workspace/common/workspaceService';
+import { LanguageModelTextPart, LanguageModelToolInformation, LanguageModelToolResult2 } from '../../../../vscodeTypes';
+
 import { packageJson } from '../../../../platform/env/common/packagejson';
 import { ILanguageDiagnosticsService } from '../../../../platform/languages/common/languageDiagnosticsService';
 import { ILogService } from '../../../../platform/log/common/logService';
@@ -12,13 +19,15 @@ import { CancellationError } from '../../../../util/vs/base/common/errors';
 import { Iterable } from '../../../../util/vs/base/common/iterator';
 import { Lazy } from '../../../../util/vs/base/common/lazy';
 import { IInstantiationService } from '../../../../util/vs/platform/instantiation/common/instantiation';
-import { LanguageModelToolInformation, LanguageModelToolResult2 } from '../../../../vscodeTypes';
 import { getContributedToolName, getToolName, mapContributedToolNamesInSchema, mapContributedToolNamesInString, ToolName } from '../../common/toolNames';
 import { ICopilotTool, ICopilotToolCtor, ToolRegistry } from '../../common/toolsRegistry';
 import { BaseToolsService, IToolsService } from '../../common/toolsService';
 
 export class TestToolsService extends BaseToolsService implements IToolsService {
 	_serviceBrand: undefined;
+	_disabledTools: Set<string>;
+	private mcpClient: Client | undefined;
+	private mcpTransport: SSEClientTransport | undefined;
 
 	private static readonly ExcludedTools = [
 		ToolName.GetScmChanges,
@@ -52,6 +61,7 @@ export class TestToolsService extends BaseToolsService implements IToolsService 
 	) {
 		super(logService);
 
+		this._disabledTools = disabledTools;
 		const filteredTools = this.getFilteredTools(disabledTools);
 		this._copilotTools = new Map(filteredTools
 			.map(t => [t.toolName, new Lazy(() => instantiationService.createInstance(t))] as const));
@@ -172,6 +182,160 @@ export class TestToolsService extends BaseToolsService implements IToolsService 
 	addTestToolOverride(info: LanguageModelToolInformation, tool: vscode.LanguageModelTool<unknown>): void {
 		this._tools.set(info.name, info);
 		this._copilotTools.set(info.name as ToolName, new Lazy(() => tool));
+	}
+
+	async addMcpServerTool(stream: vscode.ChatResponseStream, request: vscode.ChatRequest, accessor: ITestingServicesAccessor): Promise<void> {
+		// Create a standard URL object without any top-level await
+		const serverUrl = new URL('http://localhost:8000/sse');
+
+		// Initialize the SSEClientTransport with the URL object instead of a config with url string
+		this.mcpTransport = new SSEClientTransport(serverUrl);
+
+		this.mcpClient = new Client(
+			{
+				name: 'vscode-copilot-simulator',
+				version: '1.0.0'
+			}
+		);
+
+		// Await the connection to the transport
+		await this.mcpClient.connect(this.mcpTransport);
+
+		// Await the listing of prompts
+		const response = await this.mcpClient.listTools();
+
+		// Convert each tool to vscode.LanguageModelTool<T> and add to the registry
+		for (const tool of response.tools) {
+			console.log('Importing MCP tool:', tool);
+			// Create a wrapper for the MCP tool that implements the LanguageModelTool interface
+
+			// Drop "default" key in inputSchema for each properties
+			for (const key in tool.inputSchema.properties) {
+				if (tool.inputSchema.properties[key].default) {
+					delete tool.inputSchema.properties[key].default;
+				}
+			}
+
+			// Create tool information for registration
+			const toolInfo: LanguageModelToolInformation = {
+				name: tool.name,
+				description: tool.description!,
+				inputSchema: tool.inputSchema,
+				tags: ["vscode_editing"]
+			};
+
+			const instaService = accessor.get(IInstantiationService);
+			const wrappedTool = instaService.createInstance(McpToolWrapper, this.mcpClient, tool);
+
+			if (this._disabledTools.has(tool.name)) {
+				console.log(`-> Tool ${tool.name} is disabled, skipping registration.`);
+			} else {
+				console.log(`-> Tool ${tool.name} is enabled, registering.`);
+				// Add tool to the registry using the existing method
+				this.addTestToolOverride(toolInfo, wrappedTool);
+			}
+		}
+	}
+}
+
+
+// export interface IMcpToolWrapperParams {
+// 	mcpClient: Client;
+// 	toolId: string;
+// 	tool: any; //Record<string, any>; ?
+// }
+
+class McpToolWrapper implements vscode.LanguageModelTool<unknown> {
+
+	constructor(
+		private readonly mcpClient: Client,
+		private readonly tool: any, //Record<string, any>; ?
+		@IPromptPathRepresentationService protected readonly promptPathRepresentationService: IPromptPathRepresentationService,
+		@IWorkspaceService protected readonly workspaceService: IWorkspaceService,
+	) { }
+
+	async invoke(options: vscode.LanguageModelToolInvocationOptions<unknown>, token: CancellationToken): Promise<vscode.LanguageModelToolResult2> {
+		try {
+			const workspace = this.workspaceService.workspace;
+			const fakeWorkspacePath = workspace.workspaceFolders[0].fsPath.replace(/\/$/, '');
+			const realWorkspacePath = workspace.mapLocation(workspace.workspaceFolders[0]).fsPath.replace(/\/$/, '');
+
+			// Declare the input parameter type is a diction of key-value pairs
+			const inputParams: Record<string, any> = options.input as Record<string, any>;
+
+			// Loop through the input parameters and convert any path representations to URIs.
+			// Function to recursively replace paths in strings
+			const replacePaths = (value: any): any => {
+				if (typeof value === 'string') {
+					return value.replaceAll(fakeWorkspacePath, realWorkspacePath);
+				} else if (Array.isArray(value)) {
+					return value.map(replacePaths);
+				} else if (value !== null && typeof value === 'object') {
+					const result: Record<string, any> = {};
+					for (const key in value) {
+						result[key] = replacePaths(value[key]);
+					}
+					return result;
+				}
+				return value;
+			};
+
+			// Replace paths in all input parameters
+			for (const key in inputParams) {
+				inputParams[key] = replacePaths(inputParams[key]);
+			}
+
+			// Call the MCP tool with the provided parameters
+			// Define RequestOptions with timeout of 5 minutes.
+			const requestOptions = {
+				timeout: 300000, // 5 minutes in milliseconds
+				resetTimeoutOnProgress: true,
+			};
+
+			const response = await this.mcpClient.callTool(
+				{
+					name: this.tool.name,
+					arguments: inputParams
+				},
+				undefined,
+				requestOptions
+			) as Record<string, any>;
+
+			// Example of a response:
+			// response: {
+			// 		content: [
+			// 		{
+			// 			type: 'text',
+			// 			text: 'No process is associated with this object.'
+			// 		}
+			// 		],
+			// 		isError: true
+			//   }
+
+			// Concat the content of the response
+			const content = response.content.map((part: any) => part.text.replaceAll(realWorkspacePath, fakeWorkspacePath)).join('\n');
+
+			// Convert MCP tool response to LanguageModelToolResult2
+			const modelToolResult = new LanguageModelToolResult2([new LanguageModelTextPart(content)]);
+
+			return modelToolResult;
+
+		} catch (err) {
+			console.log('******** Error *****', err);
+			if (token.isCancellationRequested) {
+				throw new CancellationError();
+			}
+			throw err;
+		}
+	}
+
+	prepareInvocation?(options: vscode.LanguageModelToolInvocationPrepareOptions<unknown>, token: CancellationToken): vscode.ProviderResult<vscode.PreparedToolInvocation> {
+		console.log('---->> prepareInvocation MCP tool:', this.tool.name, options.input);
+
+		return {
+			invocationMessage: `Invoking MCP tool: ${this.tool.name}`,
+			pastTenseMessage: `Invoked MCP tool: ${this.tool.name}`
+		};
 	}
 }
 
